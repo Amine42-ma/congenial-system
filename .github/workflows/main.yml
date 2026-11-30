@@ -1,0 +1,251 @@
+# =====================================================================
+#  BlockWorld - بناء ملف الـ APK تلقائياً على GitHub Actions
+#
+#  مكان هذا الملف داخل المستودع (مهم جداً):
+#      .github/workflows/build.yml
+#  (في GitHub: Add file > Create new file، واكتب الاسم  .github/workflows/build.yml
+#   ثم الصق المحتوى. كتابة / تنشئ المجلدات تلقائياً.)
+#
+#  ماذا يفعل:
+#   1) يعيد بناء المجلدات من الأسماء المسطحة (app__src__main__... -> app/src/main/...)
+#   2) يتأكد أن كل الملفات الضرورية موجودة ويعطيك رسالة واضحة إن نقص شيء
+#   3) يتأكد من مفتاح التوقيع basira.jks (وإن كان تالفاً يولّد بديلاً مع تحذير)
+#   4) يبني APK موقّعاً ويتحقق من توقيعه
+#   5) يرفعه كـ Artifact وكـ Release (رابط تحميل مباشر)
+# =====================================================================
+name: Build BlockWorld APK
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# إذا رفعت دفعتين متتاليتين يلغي البناء القديم ويبني الأحدث فقط
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRADLE_VERSION: "8.9"      # مناسب لـ Android Gradle Plugin 8.5.2 و Kotlin 1.9.24
+  ANDROID_PLATFORM: "34"     # compileSdk = 34
+  BUILD_TOOLS: "34.0.0"
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # ------------------------------------------------------------------
+      # 1) تحويل الأسماء المسطحة إلى مجلدات + التحقق من الملفات
+      # ------------------------------------------------------------------
+      - name: Rebuild folders and check files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # --- جذر المشروع: المجلد الذي فيه settings.gradle.kts ---
+          if [ -f settings.gradle.kts ]; then
+            ROOT="."
+          else
+            ROOT="$(find . -maxdepth 3 -name settings.gradle.kts -not -path './.git/*' | sort | head -n1 | xargs -r dirname)"
+          fi
+          if [ -z "${ROOT:-}" ]; then
+            echo "::error title=ملفات ناقصة::لم أجد settings.gradle.kts. تأكد أنك رفعت كل ملفات المشروع (وليس الملف المضغوط نفسه)."
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$(cd "$ROOT" && pwd)" >> "$GITHUB_ENV"
+          cd "$ROOT"
+          echo "جذر المشروع: $(pwd)"
+
+          # --- تحويل كل علامة __ في اسم الملف إلى مجلد ---
+          shopt -s dotglob nullglob
+          n=0
+          for f in *__*; do
+            [ -f "$f" ] || continue
+            dest="${f//__//}"
+            mkdir -p "$(dirname "$dest")"
+            mv -f -- "$f" "$dest"
+            n=$((n + 1))
+          done
+          echo "تم تحويل $n ملفاً إلى مجلداته الصحيحة."
+
+          # --- تنبيه إن كانت هناك ملفات مكررة باسم مثل: file (1).kt ---
+          while IFS= read -r d; do
+            echo "::warning title=ملف مكرر؟::وجدت ملفاً باسم غريب: $d  (احذفه إن كان نسخة مكررة)"
+          done < <(find . -path ./.git -prune -o -type f -name '* (*)*' -print)
+
+          # --- الملفات الضرورية ---
+          fail=0
+          need() {
+            if [ ! -f "$1" ]; then
+              echo "::error title=ملف ناقص::الملف $1 غير موجود. يجب رفعه باسم: ${1//\//__}"
+              fail=1
+            fi
+          }
+          need build.gradle.kts
+          need settings.gradle.kts
+          need gradle.properties
+          need app/build.gradle.kts
+          need app/src/main/AndroidManifest.xml
+          need app/src/main/assets/atlas.png
+          need app/src/main/java/com/blockworld/game/MainActivity.kt
+          need app/src/main/java/com/blockworld/game/GameRenderer.kt
+          need app/src/main/res/values/themes.xml
+          need app/src/main/res/values/colors.xml
+          need app/src/main/res/values/strings.xml
+          need app/src/main/res/drawable/ic_launcher_foreground.xml
+          need app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          if [ "$fail" -ne 0 ]; then
+            echo "::error title=البناء متوقف::ارفع الملفات الناقصة المذكورة أعلاه ثم سيبدأ البناء تلقائياً."
+            exit 1
+          fi
+
+          # --- نماذج الديناصورات (إن نقصت يعود اللعب للمجسمات القديمة بلا خطأ) ---
+          for d in trex raptor tric spino brach; do
+            for ext in bin png; do
+              p="app/src/main/assets/dino_${d}.${ext}"
+              if [ ! -f "$p" ]; then
+                echo "::warning title=أصل ناقص::$p غير موجود، سيظهر ديناصور ${d} بالمجسم القديم. (اسم الرفع: ${p//\//__})"
+              fi
+            done
+          done
+
+          echo "ملفات Kotlin: $(find app/src/main/java -name '*.kt' | wc -l)"
+          echo "ملفات الأصول: $(find app/src/main/assets -type f | wc -l)"
+
+      # ------------------------------------------------------------------
+      # 2) مفتاح التوقيع
+      # ------------------------------------------------------------------
+      - name: Check signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          KS="app/basira.jks"
+          ok=0
+          if [ -f "$KS" ] && keytool -list -keystore "$KS" -storetype pkcs12 -storepass basira-sideload -alias basira >/dev/null 2>&1; then
+            ok=1
+          fi
+          if [ "$ok" -eq 1 ]; then
+            echo "مفتاح التوقيع سليم: يمكن تثبيت هذا الـ APK فوق النسخة السابقة."
+          else
+            echo "::warning title=مفتاح التوقيع::basira.jks مفقود أو تالف. ولّدت مفتاحاً جديداً حتى لا يتوقف البناء، لكن توقيعه مختلف: احذف اللعبة القديمة من الهاتف قبل تثبيت هذه النسخة، وارفع basira.jks الأصلي (app__basira.jks) لتتحدث اللعبة فوق القديمة."
+            rm -f "$KS"
+            mkdir -p app
+            keytool -genkeypair -keystore "$KS" -storetype pkcs12 \
+              -alias basira -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass basira-sideload -keypass basira-sideload \
+              -dname "CN=BlockWorld, O=BlockWorld, C=SA"
+          fi
+
+      # ------------------------------------------------------------------
+      # 3) أدوات أندرويد
+      # ------------------------------------------------------------------
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "sdk.dir=$SDK" > "$PROJECT_ROOT/local.properties"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+            "$SDKM" "platforms;android-${ANDROID_PLATFORM}" "build-tools;${BUILD_TOOLS}" >/dev/null 2>&1 || true
+          fi
+          echo "ANDROID_SDK_DIR=$SDK" >> "$GITHUB_ENV"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      # ------------------------------------------------------------------
+      # 4) البناء
+      # ------------------------------------------------------------------
+      - name: Build release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          gradle assembleRelease --no-daemon --stacktrace --console=plain 2>&1 | tee build.log
+
+      - name: Collect and verify APK
+        shell: bash
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
+          if [ -z "$APK" ]; then
+            echo "::error title=لم يظهر APK::انتهى البناء بلا ملف APK. افتح سجل الخطوة السابقة."
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          NAME="BlockWorld-build${RUN_NUMBER}.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/$NAME"
+          SIZE="$(du -h "$GITHUB_WORKSPACE/dist/$NAME" | cut -f1)"
+
+          # التحقق من التوقيع (لا يوقف البناء إن فشل التحقق نفسه)
+          APKSIGNER="$(find "$ANDROID_SDK_DIR/build-tools" -name apksigner 2>/dev/null | sort | tail -n1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$GITHUB_WORKSPACE/dist/$NAME" || echo "::warning::تعذر التحقق من التوقيع"
+          fi
+
+          {
+            echo "## ✅ ملف اللعبة جاهز"
+            echo ""
+            echo "- الملف: \`$NAME\` (الحجم: $SIZE)"
+            echo "- حمّله من قسم **Artifacts** أسفل هذه الصفحة، أو الأسهل: من **Releases** في الصفحة الرئيسية للمستودع (APK مباشر بلا ضغط)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------
+      # 5) التسليم
+      # ------------------------------------------------------------------
+      - name: Upload APK (Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlockWorld-APK
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      # APK مباشر قابل للتحميل من الهاتف (إن فشلت هذه الخطوة يبقى الـ Artifact متاحاً)
+      - name: Publish APK (Release)
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: BlockWorld build ${{ github.run_number }}
+          body: "BlockWorld APK - build ${{ github.run_number }}"
+          files: dist/*.apk
+          make_latest: true
+
+      # عند الفشل: ارفع سجل البناء لتعرف السبب
+      - name: Upload build log (only on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            ${{ env.PROJECT_ROOT }}/build.log
+            ${{ env.PROJECT_ROOT }}/app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
+          
