@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- left face (dirt) -->
+    <path
+        android:fillColor="#8A6240"
+        android:pathData="M26,42L54,56L54,88L26,74Z" />
+    <!-- right face (darker dirt) -->
+    <path
+        android:fillColor="#6A4A30"
+        android:pathData="M54,56L82,42L82,74L54,88Z" />
+    <!-- top face (grass) -->
+    <path
+        android:fillColor="#6DB63A"
+        android:pathData="M54,28L82,42L54,56L26,42Z" />
+    <!-- grass fringe on the left face -->
+    <path
+        android:fillColor="#58A02E"
+        android:pathData="M26,42L54,56L54,63L50,60L46,64L42,59L38,63L34,58L30,60L26,56Z" />
+    <!-- grass fringe on the right face -->
+    <path
+        android:fillColor="#448A24"
+        android:pathData="M54,56L82,42L82,56L78,60L74,56L70,61L66,57L62,62L58,59L54,63Z" />
+    <!-- light edge on top -->
+    <path
+        android:fillColor="#A3DB6A"
+        android:pathData="M54,28L82,42L80.5,42.8L54,30Z" />
+</vector>
